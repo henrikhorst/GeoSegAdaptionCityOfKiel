@@ -18,11 +18,12 @@ analysis/
 │   │   ├── requirements.txt
 │   │   ├── prepare_potsdam.py
 │   │   ├── train_supervision.py
-│   │   ├── potsdam_test.py
+│   │   ├── potsdam_test.py       # Legacy single-reference evaluation
+│   │   ├── potsdam_benchmark_test.py
 │   │   ├── create_potsdam_overlays.py
 │   │   ├── config/
 │   │   ├── geoseg/               # Python package
-│   │   └── tools/
+│   │   └── tools/                # Includes potsdam_benchmark_patches.py
 │   ├── data/                     # Prepared datasets (generated)
 │   ├── pretrain_weights/          # Optional backbone weights
 │   ├── model_weights/             # Training checkpoints (generated)
@@ -32,8 +33,10 @@ analysis/
     └── Potsdam/                  # Original extracted Potsdam dataset
         ├── RGB/                  # Example subfolder name
         │   └── top_potsdam_2_10_RGB.tif
-        └── Labels/               # Example subfolder name
-            └── top_potsdam_2_10_label.tif
+        ├── Labels/               # Full references
+        │   └── top_potsdam_2_10_label.tif
+        └── Labels_noBoundary/     # Eroded references
+            └── top_potsdam_2_13_label_noBoundary.tif
 ```
 
 If the repository has not yet been cloned, run the following from the `analysis/` directory:
@@ -58,7 +61,7 @@ From `analysis/airs/`, the source dataset is `../datasets/Potsdam`, the reposito
 
 The initial dataset preparation script only uses the Python standard library. The subsequent patch generation, training, evaluation and visualization require the project dependencies.
 
-For example, create a Conda environment from `analysis/airs/`:
+If your existing environment runs GeoSeg with Python 3.8.20, keep it; do not upgrade Python, PyTorch or CUDA just for the benchmark update. The new Python scripts use Python 3.8-compatible syntax and standard-library APIs. Actual compatibility with installed third-party packages must be checked locally. Python 3.8 is end-of-life; for a new environment, prefer a supported Python version compatible with the GeoSeg dependencies. For example, create a separate Conda environment from `analysis/airs/`:
 
 ```bash
 conda create -n airs python=3.10
@@ -89,164 +92,156 @@ These extra packages are not required for the Potsdam preparation script or UNet
 
 ### 3. Download and prepare the original Potsdam tiles
 
-Download the RGB orthophotos and their corresponding semantic ground-truth labels from the [official ISPRS benchmark website](https://www.isprs.org/education/benchmarks/UrbanSemLab/default.aspx). Extract the archives into `analysis/datasets/Potsdam/` before running the script. ZIP files are not processed directly.
+Download the extracted Potsdam RGB orthophotos, full ground-truth labels and official `noBoundary` reference labels from the [ISPRS benchmark download page](https://www.isprs.org/resources/datasets/benchmarks/UrbanSemLab/default.aspx). All 37 tiles used by this experiment must have RGB and full labels; the 14 test tiles must also have the official eroded labels. The excluded tile `7_10` is not required. Do not mix multiple copies of the same tile in the input directories.
 
-Files must follow the ISPRS tile naming convention, for example:
+Example filenames (nested folders are supported):
 
 ```text
-top_potsdam_2_10_RGB.tif
-top_potsdam_2_10_label.tif
+../datasets/Potsdam/RGB/top_potsdam_2_10_RGB.tif
+../datasets/Potsdam/Labels/top_potsdam_2_10_label.tif
+../datasets/Potsdam/Labels/top_potsdam_2_13_label.tif
+../datasets/Potsdam/Labels_noBoundary/top_potsdam_2_13_label_noBoundary.tif
 ```
 
-Labels named `top_potsdam_2_10_label_noBoundary.tif` are also accepted, as are `.tiff` extensions. If both label variants exist for a tile, the regular label is preferred. The script does not erode labels or otherwise change their pixel values.
+Both `.tif` and `.tiff` input suffixes are recognized. The preparation script copies the files without changing pixel values. It **never substitutes eroded labels for full labels** and does not compute erosion itself. See the [ISPRS evaluation protocol](https://www.isprs.org/resources/datasets/benchmarks/UrbanSemLab/semantic-labeling.aspx) for the distinction: the eroded reference excludes uncertain object-boundary pixels using the official three-pixel-radius erosion.
 
-The RGB files and labels may be located in separate or nested subdirectories; the script searches recursively and pairs files by tile ID. The example subfolder names `RGB` and `Labels` above are not required.
+#### Fixed experimental split
 
-#### Option A: Use a common dataset directory (recommended for the layout above)
+This workflow follows section 4.1.1 of the [accepted UNetFormer manuscript](https://www.research.lancs.ac.uk/portal/services/downloadRegister/359582221/UNetFormer_accepted.pdf), rather than randomly splitting all 38 tiles.
 
-From `analysis/airs/`, run:
+| Split | Tiles | Label variant | Purpose |
+| --- | ---: | --- | --- |
+| Training | 22 | Full | Fit the model |
+| Validation | 1 (`2_10`) | Full | Select the best checkpoint using `val_F1` |
+| Test | 14 | Full and eroded | Final independent evaluation |
+| Excluded | 1 (`7_10`) | — | Known annotation errors in the original protocol |
+
+The test tile IDs are `2_13`, `2_14`, `3_13`, `3_14`, `4_13`, `4_14`, `4_15`, `5_13`, `5_14`, `5_15`, `6_13`, `6_14`, `6_15`, `7_13`. All remaining official training tiles except `2_10` and `7_10` form the training set. Splitting occurs before cropping or augmentation. The test tiles must not be used for training, checkpoint selection or hyperparameter tuning.
+
+#### Prepare the dataset
+
+All commands below are run from `analysis/airs/`. If `data/potsdam/` already contains an earlier experiment, archive the entire directory first (including patches), for example:
+
+```bash
+# Only if data/potsdam already exists:
+mv data/potsdam "data/potsdam_legacy_$(date +%Y%m%d_%H%M%S)"
+```
+
+Preview the preparation without copying anything:
 
 ```bash
 python geoseg/prepare_potsdam.py \
     --source ../datasets/Potsdam \
     --output data/potsdam \
-    --expected-tiles 38
+    --dry-run
 ```
 
-Use `--expected-tiles 38` only if you have all 38 matching RGB/label pairs. If you have a different complete labeled subset, omit the option or set it to the correct number (e.g. `--expected-tiles 24`). At least two pairs are required.
-
-#### Option B: Provide separate input directories
-
-If the RGB images and labels are stored in known separate folders, you can instead run:
+Then prepare the data:
 
 ```bash
 python geoseg/prepare_potsdam.py \
-    --images-dir ../datasets/Potsdam/RGB \
-    --labels-dir ../datasets/Potsdam/Labels \
-    --output data/potsdam \
-    --expected-tiles 38
+    --source ../datasets/Potsdam \
+    --output data/potsdam
 ```
 
-Replace `RGB` and `Labels` with the actual folder names. Use either `--source` or both separate directory options, not a combination of the two.
+Alternatively, specify two directories with `--images-dir` and `--labels-dir`. The labels directory must contain **both** variants, possibly in subdirectories. Use either `--source` or both separate directory arguments.
 
-#### Optional: Run the preparation script from inside the repository
-
-If your terminal is already in `analysis/airs/geoseg/`, the equivalent preparation command is:
+From `analysis/airs/geoseg/`, the equivalent preparation command is:
 
 ```bash
 python prepare_potsdam.py \
     --source ../../datasets/Potsdam \
-    --output ../data/potsdam \
-    --expected-tiles 38
+    --output ../data/potsdam
 ```
 
-Then return to `analysis/airs/` using `cd ..` before proceeding. Both preparation commands write to exactly the same output directory, `analysis/airs/data/potsdam/`.
+Return to `analysis/airs/` (`cd ..`) before running the remaining commands.
 
-#### What the preparation script does
+The script fails before copying if a required tile or label variant is missing, if a recognized tile ID is unknown, or if duplicate files are discovered. It refuses to overwrite an existing output directory to avoid mixing old and new splits. The old random-split options (`--seed`, `--val-fraction`, `--max-tiles`, `--expected-tiles`, `--allow-unmatched`, `--overwrite`) are deliberately not part of this strict benchmark command. The source data is not changed. The `split_manifest.json` file lists original paths and tile assignments.
 
-- Matches RGB orthophotos and corresponding label TIFFs by their tile IDs.
-- Splits the original tiles before any patch extraction or augmentation. This prevents patches from a single original tile from being assigned to both training and validation.
-- Defaults to a validation fraction of 0.20 and random seed 42. With 38 pairs, this produces 30 training tiles and 8 validation tiles.
-- Copies the selected TIFFs into the appropriate folders; the original dataset is not modified.
-- Standardizes copied filenames to `*_RGB.tif` and `*_label.tif`, regardless of whether a source label had a `_noBoundary` suffix.
-- Records the split and original file paths in `split_manifest.json` for reproducibility.
+### 4. Generate aligned training, validation and test patches
 
-Expected output:
+Use the benchmark-specific patch tool with color-tolerance support (NumPy and Pillow are required). All commands are run from `analysis/airs/`. The version of `tools/potsdam_benchmark_patches.py` used here must support `--color-tolerance` and `--check-labels` (check with `--help` if necessary).
+
+#### Known Potsdam annotation color deviations
+
+Some versions of the official Potsdam annotations contain RGB values that do not exactly match the ISPRS class palette. In particular, [TorchGeo issue #1727](https://github.com/torchgeo/torchgeo/issues/1727) reports that `top_potsdam_4_12_label.tif` from `5_Labels_all.zip` is an overlay rather than a pure segmentation mask, and that the alternative `5_Labels_for_participants.zip` contains a proper label mask for this tile.
+
+For simplicity, this project's current workflow **keeps the existing source TIFFs and the fixed benchmark split unchanged**. No additional downloads or replacement tiles are required for the locally verified input dataset. Instead, the patch tool maps near-palette annotation colors to class indices during patch generation using an explicit tolerance of 64 per RGB channel.
+
+For example, RGB `(2, 2, 214)` is mapped to the building class (blue, `(0, 0, 255)`), and `(2, 215, 214)` is mapped to low vegetation (cyan, `(0, 255, 255)`). Exact palette colors are preserved. Each channel must be within 64 intensity levels of the corresponding official color component; colors outside the tolerance and colors near the unused magenta palette entry still cause an error. The default without `--color-tolerance` is strict matching (tolerance `0`). This is a label-decoding step, not an image enhancement or a modification of the original TIFFs.
+
+The local read-only label check reported the following deviations:
+
+| Full training label | Pixels requiring color correction | Share of tile | Maximum per-channel deviation |
+| --- | ---: | ---: | ---: |
+| `top_potsdam_4_12_label.tif` | 36,000,000 / 36,000,000 | 100% | 42 |
+| `top_potsdam_6_7_label.tif` | 246,304 / 36,000,000 | 0.6842% | 3 |
+| All other 49 masks | 0 | 0% | 0 |
+| **Total (51 masks)** | **36,246,304 / 1,836,000,000** | **1.9742% of all checked pixels** | **42** |
+
+Only two training masks required tolerant decoding in the checked dataset; neither had corrected pixels mapped to the ignore class. The validation mask and all 28 test masks (14 full and 14 eroded) already matched the official palette exactly. These counts describe the local source files, not necessarily every Potsdam download.
+
+**Scientific limitation:** A successful color check establishes that pixels can be assigned to palette classes, not that the annotations are semantically correct. In particular, the tolerant conversion of the reported overlay for `4_12` is a pragmatic workaround, not a verified reconstruction of the original ground truth. The workaround may affect model training and therefore both final evaluation scores. It does not alter the validation or test ground truth in the observed dataset. Report the tolerance and the affected tiles when comparing results with upstream GeoSeg or UNetFormer. Replacing the suspect training masks with verified official references and regenerating the patches is an optional alternative for a stricter reproduction, not a requirement for this workflow.
+
+#### 4a. Check all labels before generating patches
+
+```bash
+python geoseg/tools/potsdam_benchmark_patches.py --data-root data/potsdam --color-tolerance 64 --check-labels
+```
+
+The preflight checks all 51 required masks (22 training, 1 validation, 14 full test and 14 eroded test), verifies image/mask dimensions and agreement between the two test references outside ignored pixels, and reports the number of pixels requiring correction. It does not write patches or modify files. The expected summary for the checked local dataset is:
 
 ```text
-analysis/airs/data/potsdam/
-├── train_images/          # 30 RGB TIFFs
-├── train_masks/           # 30 label TIFFs
-├── test_images/           # 8 RGB TIFFs
-├── test_masks/            # 8 label TIFFs
-└── split_manifest.json
+Label check passed: 51 masks, 36,246,304 / 1,836,000,000 pixels need color correction. No files written.
 ```
 
-**Important:** In this repository, the directories named `test_*` are used for the locally held-out validation tiles. This split is not the independent official ISPRS benchmark test set. Adjacent original tiles may still share spatial context, and results from this split should not be presented as official benchmark scores.
+If you use different source files, review any additional corrected pixels before proceeding, especially in the validation or test masks. Investigate errors rather than simply increasing the tolerance. For verified source masks with exact palette colors, strict matching with `--color-tolerance 0` is also supported.
 
-#### Preparation options and troubleshooting
+#### 4b. Generate patches using the same tolerance
 
-| Option | Purpose |
-| --- | --- |
-| `--val-fraction 0.20` | Proportion of matched tiles assigned to validation. |
-| `--seed 42` | Random seed for the tile split. |
-| `--expected-tiles 38` | Fail if the number of selected matching pairs differs from the specified value. |
-| `--max-tiles N` | Use only the first N matched tiles in sorted order before splitting (0 means all). Useful for a small trial run; adjust or omit `--expected-tiles` accordingly. |
-| `--allow-unmatched` | Ignore unmatched files and process only paired tiles. Use deliberately when the dataset includes unlabeled images. |
-| `--overwrite` | Replace prepared TIFFs and the split manifest in an existing output directory. |
-
-By default, unmatched images or labels cause an error. Duplicate RGB tiles and duplicate label files of the same variant also cause an error; remove duplicate copies or narrow the input directories. The script checks filenames and matching IDs, not the actual image contents, dimensions or label colors.
-
-For a complete list of parameters:
+After the label check succeeds, run:
 
 ```bash
-python geoseg/prepare_potsdam.py --help
+python geoseg/tools/potsdam_benchmark_patches.py --data-root data/potsdam --color-tolerance 64
 ```
 
-If you change the split or regenerate the prepared TIFFs, use a fresh output directory or explicitly add `--overwrite`. **Previously generated patch directories are not removed automatically.** Remove or archive the old `data/potsdam/train/` and `data/potsdam/test/` patch directories before regenerating them. Otherwise stale patches can contaminate the split. Old predictions and overlays should also be kept separate from results for the new split. Do not remove the original dataset in `../datasets/Potsdam/`.
+Use the same tolerance for both commands. There is no need to run `prepare_potsdam.py` again or replace any source TIFFs. If the patches have already been generated successfully with tolerance 64 and the expected split, continue to training in step 5 instead of rerunning patch generation.
 
-### 4. Generate the training and validation patches
+This produces the same file naming and class-index conventions as GeoSeg. The patch size and stride are both 1024 pixels. For training, the tool retains the upstream original, horizontal-flip and vertical-flip whole-tile variants. Validation and test patches are not augmented. Full and eroded test masks are cropped on exactly the same grid as their shared RGB image patches. The tool validates dimensions, recognized annotation colors, and agreement between the two test references wherever the eroded reference is not ignored.
 
-Run the following commands from `analysis/airs/` after activating the environment and preparing the original tiles. The patch size and stride are both 1024 pixels. Training mode applies additional augmentation; validation mode is used for the held-out tiles.
+The new patch tool intentionally differs from the original in its handling of padding: it converts source annotations to class indices first, then pads labels with ignore index `6` rather than treating artificial borders as a regular class. It rejects annotation colors that cannot be matched to the palette within the explicitly selected tolerance rather than silently assigning them to class `0`. Black annotation pixels (official ignored boundaries or no-data) also map to index `6`. No erosion is performed by the patch tool, and no `--eroded` flag is necessary because both variants are processed together. The original `tools/potsdam_patch_split.py` remains available for legacy workflows; do not mix its outputs into the new benchmark directories.
 
-**Training patches:**
-
-```bash
-python geoseg/tools/potsdam_patch_split.py \
-    --img-dir data/potsdam/train_images \
-    --mask-dir data/potsdam/train_masks \
-    --output-img-dir data/potsdam/train/images_1024 \
-    --output-mask-dir data/potsdam/train/masks_1024 \
-    --mode train --split-size 1024 --stride 1024 --rgb-image
-```
-
-**Validation patches:**
-
-```bash
-python geoseg/tools/potsdam_patch_split.py \
-    --img-dir data/potsdam/test_images \
-    --mask-dir data/potsdam/test_masks \
-    --output-img-dir data/potsdam/test/images_1024 \
-    --output-mask-dir data/potsdam/test/masks_1024 \
-    --mode val --split-size 1024 --stride 1024 --rgb-image
-```
-
-**Do not use `--eroded` with files generated by `prepare_potsdam.py`.** That flag tells the patch script to look for filenames ending in `_label_noBoundary.tif`, whereas the preparation script always normalizes the output to `_label.tif`. Likewise, no `test_masks_eroded/` folder is created or required by this workflow.
-
-Optional: generate color-coded ground-truth masks for visual inspection. These are not the class-index masks used for training or validation.
-
-```bash
-python geoseg/tools/potsdam_patch_split.py \
-    --img-dir data/potsdam/test_images \
-    --mask-dir data/potsdam/test_masks \
-    --output-img-dir data/potsdam/test/images_1024 \
-    --output-mask-dir data/potsdam/test/masks_1024_rgb \
-    --mode val --split-size 1024 --stride 1024 --gt --rgb-image
-```
-
-After patch generation, the data layout should look like this:
+Expected layout:
 
 ```text
 data/potsdam/
-├── train_images/           # Original-size RGB tiles
-├── train_masks/            # Original-size label tiles
-├── test_images/            # Original-size validation RGB tiles
-├── test_masks/             # Original-size validation labels
+├── train_images/          # 22 original-size RGB TIFFs
+├── train_masks/           # 22 full labels
+├── val_images/            # 1 RGB TIFF (2_10)
+├── val_masks/             # 1 full label
+├── test_images/           # 14 RGB TIFFs
+├── test_masks/            # 14 full labels
+├── test_masks_eroded/     # 14 original *_label_noBoundary.tif files
 ├── split_manifest.json
+├── patch_manifest.json
 ├── train/
-│   ├── images_1024/        # RGB image patches (.tif)
-│   └── masks_1024/         # Class-index masks (.png)
+│   ├── images_1024/       # 2376 image patches with whole-tile flips
+│   └── masks_1024/        # Class-index PNG masks
+├── val/
+│   ├── images_1024/       # 36 unaugmented patches
+│   └── masks_1024/        # Full class-index masks
 └── test/
-    ├── images_1024/        # RGB validation patches (.tif)
-    ├── masks_1024/         # Class-index validation masks (.png)
-    └── masks_1024_rgb/     # Optional visualization masks
+    ├── images_1024/       # 504 unaugmented patches, shared by both references
+    ├── masks_1024/        # Full class-index masks
+    ├── masks_1024_eroded/ # Eroded class-index masks
+    └── masks_1024_rgb/    # Full color ground truth for visualization
 ```
 
-Confirm that each image patch in the training and validation directories has a corresponding class-index mask with the same filename stem. Keep the 1024-pixel output layout unless you also adapt the dataset configuration.
+Patch counts assume standard 6000 × 6000 Potsdam tiles (2,916 image patches in total). `patch_manifest.json` records actual dimensions and patch counts, the selected tolerance under `color_policy`, and per-tile `label_color_stats` (corrected-pixel counts and fractions, maximum channel deviation, and corrected counts by class). Keep `split_manifest.json` and `patch_manifest.json` with the experiment results for reproducibility. The tool refuses to mix patches with an existing run. To regenerate, archive `train/`, `val/`, `test/` and `patch_manifest.json` together, leaving the prepared raw tiles and `split_manifest.json` intact. Allow sufficient free disk space for copied TIFFs and generated patches.
 
 ### 5. Train UNetFormer on Potsdam
 
-The example configuration is [config/potsdam/unetformer.py](config/potsdam/unetformer.py). It loads the training patches from `data/potsdam/train/` and the validation patches from `data/potsdam/test/`, so no dataset path changes are necessary for the layout above.
+The updated [config/potsdam/unetformer.py](config/potsdam/unetformer.py) must explicitly use `data/potsdam/train/`, `data/potsdam/val/` and `data/potsdam/test/` for the three separate datasets. `test_dataset` uses `test/masks_1024` (full labels); the evaluation script reads the eroded reference separately. The training and validation loaders remain unchanged except for the dataset paths. The original random-split checkpoint must not be reused, because it may have seen official test tiles during training.
 
 From `analysis/airs/`:
 
@@ -254,45 +249,63 @@ From `analysis/airs/`:
 python geoseg/train_supervision.py -c geoseg/config/potsdam/unetformer.py
 ```
 
-The configuration controls the model, number of epochs, batch sizes, GPU selection, learning rate, checkpoint name and logging. Adjust the batch sizes or device configuration if required by your hardware. UNetFormer uses a pretrained timm backbone by default; ensure the weights are available or configure the model accordingly for offline execution.
-
-Checkpoints are saved under `model_weights/potsdam/`, and CSV training logs under `lightning_logs/potsdam/`. For this configuration the expected checkpoint is:
+Start a fresh run (`pretrained_ckpt_path = None`, `resume_ckpt_path = None`; ordinary backbone pretraining is still supported). Adjust the batch size or device settings if needed. The supplied config migration adds `-benchmark` to the experiment/checkpoint name so older runs are not overwritten or selected by accident. For the standard UNetFormer configuration, the expected checkpoint is:
 
 ```text
-model_weights/potsdam/unetformer-r18-768crop-ms-e45/unetformer-r18-768crop-ms-e45.ckpt
+model_weights/potsdam/unetformer-r18-768crop-ms-e45-benchmark/unetformer-r18-768crop-ms-e45-benchmark.ckpt
 ```
 
-A `last.ckpt` may also be available. The best checkpoint is selected using validation F1. When rerunning training, check the exact checkpoint filename, including possible version suffixes, and ensure the configuration's `test_weights_name` identifies the checkpoint you want to evaluate (without `.ckpt`).
+Lightning may add version suffixes. Use the actual best validation checkpoint, not a checkpoint chosen by inspecting test scores. If your local configuration has a different experiment name, use that name. UNetFormer uses a pretrained timm backbone by default; ensure the weights are available or configure the model accordingly for offline execution.
 
-### 6. Evaluate and save predictions
+Only the UNetFormer Potsdam config is migrated by this update. Adapt the data roots and checkpoint names of other Potsdam model configs before using them in this benchmark.
 
-Use the same model configuration as during training:
+### 6. Evaluate both mask variants on the same test predictions
+
+Run the new evaluator from `analysis/airs/`:
 
 ```bash
-python geoseg/potsdam_test.py \
+python geoseg/potsdam_benchmark_test.py \
     -c geoseg/config/potsdam/unetformer.py \
-    -o fig_results/potsdam/unetformer_demo \
+    -o fig_results/potsdam/unetformer_benchmark \
     --rgb -t lr
 ```
 
-This evaluates the held-out validation patches and saves predicted segmentation masks as PNG files. `--rgb` enables color-coded output. Omit `-t lr` to disable test-time augmentation, or use `-t d4` for the alternative D4 transformations.
+The evaluator loads the checkpoint once and runs inference once over each test patch (with the selected TTA). It accumulates two independent confusion matrices from **the same predictions**, using the full and eroded reference respectively. There is only one prediction directory. If the checkpoint filename differs from the config, specify `--checkpoint path/to/best.ckpt`. Use `--device cpu` for CPU inference, `--device cuda:0` for an explicit GPU, or omit it for automatic selection. `--batch-size` and `--workers` can be adjusted. Omit `-t lr` to disable TTA or use `-t d4` to reproduce the upstream multiscale TTA option.
 
-If you select a checkpoint using this validation split and subsequently evaluate on it, the results are validation results, not an independent test estimate. For an independent evaluation, reserve a separate test dataset and adapt the evaluation configuration.
+The output includes PNG predictions and `metrics.json`, with both `full` and `eroded` results: F1, mIoU, overall accuracy, per-class scores, valid-pixel counts and confusion matrices. Values in the JSON file are fractions between 0 and 1. Multiply by 100 for percentages.
+
+- The **eroded** results use the reference with uncertain boundaries removed, as in the original GeoSeg README.
+- The **full** results include the annotated boundaries and are especially relevant for evaluating area estimates and detailed shapes in the Kiel application.
+- Ignore index `6` is excluded from all metrics, including padded pixels. Macro F1/mIoU use the five foreground classes (excluding `Clutter`); overall accuracy includes all six regular classes. This follows the aggregation convention of the upstream GeoSeg test script.
+
+The evaluator validates the benchmark manifest, split paths and patch names and fails on stale or mismatched test masks. It refuses to overwrite an existing result directory. The old `potsdam_test.py` remains available for legacy use; with the updated config it would evaluate only the full reference. Use `potsdam_benchmark_test.py` for the two-reference benchmark.
+
+This protocol is closer to the published UNetFormer setup, but exact numerical reproduction is not guaranteed: padding treatment, the explicit color-tolerance workaround for training masks `4_12` and `6_7` (see step 4), random training, validation-mask choice, dependencies and checkpoint selection may differ from the original run. The two test scores are not automatically transferable to real Kiel imagery.
 
 ### 7. Create overlays and area statistics (optional)
 
-After generating predictions, use the repository's overlay script to combine the segmentation masks with the corresponding aerial image patches:
+After evaluating, use the existing overlay script to combine the color-coded prediction masks with their corresponding aerial image patches:
 
 ```bash
 python geoseg/create_potsdam_overlays.py \
-    --masks fig_results/potsdam/unetformer_demo \
+    --masks fig_results/potsdam/unetformer_benchmark \
     --images data/potsdam/test/images_1024 \
     --original-images data/potsdam/test_images \
-    --output fig_results/potsdam/unetformer_demo/overlays \
+    --output fig_results/potsdam/unetformer_benchmark/overlays \
     --pixel-size 0.05 --stride 1024
 ```
 
-The output includes annotated PNG overlays and `flaechenstatistik.csv`, with percentages and estimated areas per class and patch. The Potsdam ground sampling distance is 0.05 m/pixel. The script accounts for padding at the bottom and right edges of the original tiles when calculating the statistics. For other aerial imagery, supply the correct pixel size and adjust the patch geometry as necessary. These statistics are based on predicted classes and are not independently verified survey measurements.
+The output includes annotated PNG overlays and `flaechenstatistik.csv`, with percentages and estimated areas per class and patch. The Potsdam ground sampling distance is 0.05 m/pixel. The existing overlay script accounts for padding at the bottom and right edges of the original tiles when calculating the statistics. For other aerial imagery, supply the correct pixel size and adjust the patch geometry as necessary. These statistics use predictions, not eroded ground-truth masks, and are not independently verified survey measurements.
+
+### 8. Run the lightweight regression tests (optional)
+
+From `analysis/airs/`, with NumPy and Pillow installed:
+
+```bash
+python -m unittest discover -s geoseg/tests -p test_potsdam_benchmark.py
+```
+
+The tests generate miniature synthetic RGB and label TIFFs for the complete tile list, and check disjoint splits, missing/duplicate files, correct padding, aligned full/eroded patches, stale-output protection and metric calculations. An optional CPU smoke test also uses a simulated PyTorch model to check that one set of predictions is evaluated against both references (skipped if PyTorch or tqdm is unavailable). These tests do not train a neural network or require a GPU. A real-data training and evaluation run is still necessary to validate the complete environment.
 
 ## Other supported datasets and models
 
@@ -456,7 +469,7 @@ Vaihingen:
 python geoseg/vaihingen_test.py -c geoseg/config/vaihingen/dcswin.py -o fig_results/vaihingen/dcswin --rgb -t d4
 ```
 
-Potsdam with DC-Swin (after training that model):
+Potsdam with DC-Swin (legacy single-reference evaluation; for the fixed benchmark, first adapt its config to separate train/val/test as above, and use `potsdam_benchmark_test.py`):
 
 ```bash
 python geoseg/potsdam_test.py -c geoseg/config/potsdam/dcswin.py -o fig_results/potsdam/dcswin --rgb -t lr
@@ -494,7 +507,7 @@ python geoseg/inference_huge_image.py \
 
 ## Upstream reference results
 
-These numbers are inherited from the original GeoSeg README (in percent). They are reference results, **not measurements from the custom 80/20 Potsdam split in this README**. Different splits, label variants and stochastic training can lead to different scores.
+These numbers are inherited from the original GeoSeg README (in percent). They are reference results, **not measurements from the new local benchmark run**. Different splits, label variants, training-label color decoding, padding and stochastic training can lead to different scores.
 
 | Model | Dataset | F1 | OA | mIoU |
 | --- | --- | ---: | ---: | ---: |
